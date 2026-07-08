@@ -14,7 +14,7 @@ from nonebot.adapters.onebot.v11 import (
 )
 from nonebot.log import logger
 
-from ..db import SessionLocal
+from ..db import write_session
 from ..models import GroupMessage
 from ..services.contacts import get_display_name
 from ..services.message_utils import conversation_group_id
@@ -99,9 +99,8 @@ async def log_notice_event(bot: Bot, event):
             message_id=-1,
             reply_id=-1,
         )
-        async with SessionLocal() as session:
+        async with write_session() as session:
             session.add(msg)
-            await session.commit()
         logger.debug(f"[DB] 已记录 notice 到消息表: group_id={group_id}, raw_message={raw_message}")
     except Exception as e:
         logger.error(f"[DB] 保存 notice 到消息表失败: {e}")

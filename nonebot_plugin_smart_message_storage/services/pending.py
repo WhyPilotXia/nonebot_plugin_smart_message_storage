@@ -12,7 +12,7 @@ from sqlalchemy import desc, select
 
 from ..config import config
 from ..constants import PENDING_FILE
-from ..db import SessionLocal
+from ..db import SessionLocal, write_session
 from ..models import GroupMessage
 from ..vision import summarize_images
 from .context import after_context_chars, context_text, get_messages_by_ids, select_context_messages
@@ -264,7 +264,7 @@ def _append_text_item(items: list[dict[str, Any]], user: str, text: str) -> None
 async def _update_messages(message_replacements: dict[int, list[dict[str, Any]]]) -> None:
     if not message_replacements:
         return
-    async with SessionLocal() as session:
+    async with write_session() as session:
         for message_id, replacements in message_replacements.items():
             stmt = (
                 select(GroupMessage)
@@ -284,7 +284,6 @@ async def _update_messages(message_replacements: dict[int, list[dict[str, Any]]]
                 logger.debug(f"[AI识图] 已回写消息: message_id={message_id}")
             else:
                 logger.warning(f"[AI识图] 未能替换图片段: message_id={message_id}")
-        await session.commit()
 
 
 def _replace_one_image(raw: str, segment_text: str, image_index: int, replacement: str) -> str:

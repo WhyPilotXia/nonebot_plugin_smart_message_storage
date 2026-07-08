@@ -8,7 +8,7 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, MessageEvent, Pr
 from nonebot.log import logger
 
 from ..config import config
-from ..db import SessionLocal
+from ..db import write_session
 from ..models import GroupMessage
 from ..services.contacts import get_display_name
 from ..services.image_tasks import collect_pending_images
@@ -45,9 +45,9 @@ async def log_message(bot: Bot, event: MessageEvent):
             message_id=event.message_id,
             reply_id=reply_id,
         )
-        async with SessionLocal() as session:
+        async with write_session() as session:
             session.add(msg)
-            await session.commit()
+            await session.flush()
             await session.refresh(msg)
         logger.debug(f"[DB] 已记录消息: group_id={group_id}, user_id={event.user_id}, message_id={event.message_id}")
     except Exception as e:
