@@ -22,6 +22,11 @@ _lock = asyncio.Lock()
 _flush_task: Optional[asyncio.Task] = None
 _in_progress: set[str] = set()
 
+# 单次识图请求允许的最大图片数。
+# glm-4v-flash 实测单次最多 5 张，超过会报 1210「输入图片数量超过限制」；
+# 之前把全部待识别图片一次性提交，超过上限导致整批失败。
+VISION_MAX_IMAGES_PER_CALL = 5
+
 
 def _load_pending_unlocked() -> list[dict[str, Any]]:
     if not PENDING_FILE.exists():
@@ -146,12 +151,47 @@ async def flush_stale_pending() -> int:
     return 0
 
 
+def _batch_timeline(timeline: list[dict[str, Any]], start: int, count: int) -> list[dict[str, Any]]:
+    """截取本批图片对应的时间线：文本上下文保留，图片项重编号为批内索引"""
+    items: list[dict[str, Any]] = []
+    for item in timeline:
+        if item.get("type") == "image":
+            index = int(item.get("index", -1))
+            if start <= index < start + count:
+                items.append({**item, "index": index - start})
+        else:
+            items.append(item)
+    return items
+
+
 async def _recognize_and_update(tasks: list[dict[str, Any]]) -> None:
     by_hash, unique_images, hash_to_index = _unique_images_in_chat_order(tasks)
     timeline = await build_timeline(tasks, hash_to_index)
 
-    result = await summarize_images(unique_images, timeline)
-    raw_records = result.get("images") if isinstance(result.get("images"), list) else []
+    # 按上游单次图片上限分批识别，批内 imageIndex 从 0 重新编号，合并时加回全局偏移；
+    # 单批失败只影响该批（保留原始 CQ 码），不再拖垮整次 flush。
+    raw_records: list[dict[str, Any]] = []
+    for start in range(0, len(unique_images), VISION_MAX_IMAGES_PER_CALL):
+        batch_images = unique_images[start:start + VISION_MAX_IMAGES_PER_CALL]
+        batch_timeline = _batch_timeline(timeline, start, len(batch_images))
+        batch_no = start // VISION_MAX_IMAGES_PER_CALL + 1
+        try:
+            result = await summarize_images(batch_images, batch_timeline)
+        except Exception as e:
+            logger.opt(exception=e).warning(
+                f"[AI识图] 第 {batch_no} 批（{len(batch_images)} 张）识别失败，该批保留原始 CQ 码: {e}"
+            )
+            continue
+        batch_records = result.get("images") if isinstance(result.get("images"), list) else []
+        for raw in batch_records:
+            if not isinstance(raw, dict):
+                continue
+            try:
+                raw["imageIndex"] = int(raw.get("imageIndex", -1)) + start
+            except (TypeError, ValueError):
+                continue
+            raw_records.append(raw)
+
     records = {}
     for index, image in enumerate(unique_images):
         raw = next((r for r in raw_records if int(r.get("imageIndex", -1)) == index), None)

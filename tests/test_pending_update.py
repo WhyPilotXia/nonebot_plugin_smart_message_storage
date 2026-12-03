@@ -15,6 +15,7 @@ from nonebot_plugin_smart_message_storage.models import GroupMessage
 from nonebot_plugin_smart_message_storage.services.context import after_context_chars
 from nonebot_plugin_smart_message_storage.services.pending import (
     _has_enough_after_context,
+    _recognize_and_update,
     _update_messages,
     build_timeline,
     maybe_flush_batch_pending,
@@ -214,5 +215,119 @@ def test_batch_flush_only_selects_tasks_with_enough_after_context(monkeypatch):
             config.message_image_batch_size = old_batch
             config.message_image_context_after_chars = old_after
             PENDING_FILE.unlink(missing_ok=True)
+
+    asyncio.run(run())
+
+
+async def _make_image_rows(count: int, start_message_id: int):
+    rows = [
+        make_message(
+            message_id=start_message_id + i,
+            raw_message=f"[CQ:image,file={i},url=x]",
+        )
+        for i in range(count)
+    ]
+    async with SessionLocal() as session:
+        session.add_all(rows)
+        await session.commit()
+        for row in rows:
+            await session.refresh(row)
+    return rows
+
+
+def _rows_to_tasks(rows, start_message_id: int):
+    return [
+        {
+            "task_id": f"task-{i}",
+            "db_id": row.id,
+            "group_id": 20002,
+            "user_id": 10001,
+            "message_id": start_message_id + i,
+            "image_index": 0,
+            "hash": f"hash-{i}",
+            "path": f"fake-{i}.jpg",
+        }
+        for i, row in enumerate(rows)
+    ]
+
+
+def test_recognize_and_update_batches_and_merges_results(monkeypatch):
+    async def run() -> None:
+        await init_db()
+        await clear_messages()
+        rows = await _make_image_rows(12, 70001)
+        tasks = _rows_to_tasks(rows, 70001)
+
+        calls = []
+
+        async def fake_summarize(images, timeline):
+            calls.append({
+                "hashes": [img["hash"] for img in images],
+                "indexes": [item["index"] for item in timeline if item.get("type") == "image"],
+            })
+            return {"images": [
+                {"imageIndex": i, "summary": f"sum-{img['hash']}", "tip": ""}
+                for i, img in enumerate(images)
+            ]}
+
+        monkeypatch.setattr(
+            "nonebot_plugin_smart_message_storage.services.pending.summarize_images",
+            fake_summarize,
+        )
+
+        await _recognize_and_update(tasks)
+
+        # 12 张图应分 3 批（5+5+2），每批时间线索引从 0 重编号
+        assert [len(c["hashes"]) for c in calls] == [5, 5, 2]
+        for c in calls:
+            assert c["indexes"] == list(range(len(c["hashes"])))
+
+        # 合并后每张图的摘要应回写到各自消息，不能张冠李戴
+        async with SessionLocal() as session:
+            for i in range(12):
+                saved = (await session.scalars(
+                    select(GroupMessage).where(GroupMessage.message_id == 70001 + i)
+                )).one()
+                assert f"sum-hash-{i}" in saved.raw_message
+                assert "[CQ:image" not in saved.raw_message
+
+    asyncio.run(run())
+
+
+def test_recognize_and_update_single_batch_failure_is_isolated(monkeypatch):
+    async def run() -> None:
+        await init_db()
+        await clear_messages()
+        rows = await _make_image_rows(12, 71001)
+        tasks = _rows_to_tasks(rows, 71001)
+
+        calls = []
+
+        async def fake_summarize(images, timeline):
+            calls.append([img["hash"] for img in images])
+            if len(calls) == 2:
+                raise RuntimeError("模拟单批失败")
+            return {"images": [
+                {"imageIndex": i, "summary": f"sum-{img['hash']}", "tip": ""}
+                for i, img in enumerate(images)
+            ]}
+
+        monkeypatch.setattr(
+            "nonebot_plugin_smart_message_storage.services.pending.summarize_images",
+            fake_summarize,
+        )
+
+        await _recognize_and_update(tasks)
+
+        assert len(calls) == 3  # 第 2 批失败仍继续第 3 批
+        async with SessionLocal() as session:
+            for i in range(12):
+                saved = (await session.scalars(
+                    select(GroupMessage).where(GroupMessage.message_id == 71001 + i)
+                )).one()
+                if 5 <= i < 10:  # 第 2 批保留原始 CQ 码
+                    assert "[CQ:image" in saved.raw_message
+                else:
+                    assert f"sum-hash-{i}" in saved.raw_message
 
     asyncio.run(run())
